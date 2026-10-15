@@ -1,471 +1,451 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"net"
+	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
+const version = "1.2.0"
+
 type Config struct {
-	LocalPublicIP   string `json:"local_public_ip"`
-	RemotePublicIP  string `json:"remote_public_ip"`
-	LocalSubnet     string `json:"local_subnet"`
-	RemoteSubnet    string `json:"remote_subnet"`
-	PSK             string `json:"psk"`
-	ConnectionName  string `json:"connection_name"`
-	IKE             string `json:"ike"`
-	ESP             string `json:"esp"`
-	KeyExchange     string `json:"key_exchange"`
-	Auto            string `json:"auto"`
-	OutputDir       string `json:"output_dir"`
-	RestartIPsec    bool   `json:"restart_ipsec"`
-	DryRun          bool   `json:"dry_run"`
-	SkipBackup      bool   `json:"skip_backup"`
-	MinPSKLength    int    `json:"min_psk_length"`
+	LocalPublicIP  string `json:"local_public_ip"`
+	RemotePublicIP string `json:"remote_public_ip"`
+	LocalSubnet    string `json:"local_subnet"`
+	RemoteSubnet   string `json:"remote_subnet"`
+	ConnectionName string `json:"connection_name"`
+	IKE            string `json:"ike"`
+	ESP            string `json:"esp"`
+	Auto           string `json:"auto"`
+	OutputDir      string `json:"output_dir"`
+	RestartIPsec   bool   `json:"restart_ipsec"`
+	DryRun         bool   `json:"dry_run"`
+	SkipBackup     bool   `json:"skip_backup"`
+	MinPSKLength   int    `json:"min_psk_length"`
 }
 
-func defaultConfig() Config {
-	return Config{
-		ConnectionName: "tunnel",
-		IKE:            "aes256-sha2",
-		ESP:            "aes256-sha2",
-		KeyExchange:    "ikev2",
-		Auto:           "start",
-		OutputDir:      ".",
-		MinPSKLength:   16,
+type Result struct {
+	OK        bool              `json:"ok"`
+	Version   string            `json:"version"`
+	DryRun    bool              `json:"dry_run"`
+	Config    Config            `json:"config"`
+	Files     []string          `json:"files"`
+	Backups   map[string]string `json:"backups,omitempty"`
+	Restarted bool              `json:"restarted"`
+}
+
+type target struct {
+	path         string
+	data         []byte
+	mode         os.FileMode
+	previous     []byte
+	previousMode os.FileMode
+	existed      bool
+	backup       string
+}
+
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+var proposalPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+(?:-[a-zA-Z0-9_-]+)*$`)
+
+func checkProposal(value string) error {
+	if !proposalPattern.MatchString(value) || strings.ContainsAny(value, "\r\n\t") {
+		return fmt.Errorf("invalid algorithm proposal: %q", value)
 	}
-}
-
-func validateIPv4(ip string) error {
-	parsed := net.ParseIP(strings.TrimSpace(ip))
-	if parsed == nil || parsed.To4() == nil {
-		return fmt.Errorf("invalid IPv4 address: %s", ip)
+	parts := strings.Split(value, ",")
+	if len(parts) != 1 {
+		return errors.New("multiple proposals are not supported")
+	}
+	allowed := map[string]bool{
+		"aes256-sha2_256":          true,
+		"aes256-sha2_384":          true,
+		"aes256-sha2_512":          true,
+		"aes128-sha2_256":          true,
+		"aes_gcm256":               true,
+		"aes_gcm128":               true,
+		"aes256-sha2_256;modp2048": true,
+	}
+	if !allowed[value] {
+		return fmt.Errorf("unsupported proposal %q; supported: aes256-sha2_256, aes256-sha2_384, aes256-sha2_512, aes128-sha2_256, aes_gcm256, aes_gcm128", value)
 	}
 	return nil
 }
 
-func validateIPv4CIDR(cidr string) error {
-	parsed, _, err := net.ParseCIDR(strings.TrimSpace(cidr))
+func validate(cfg Config) error {
+	local, err := netip.ParseAddr(cfg.LocalPublicIP)
+	if err != nil || !local.Is4() || local.IsUnspecified() || local.IsMulticast() {
+		return errors.New("local-public-ip must be a usable IPv4 address")
+	}
+	remote, err := netip.ParseAddr(cfg.RemotePublicIP)
+	if err != nil || !remote.Is4() || remote.IsUnspecified() || remote.IsMulticast() {
+		return errors.New("remote-public-ip must be a usable IPv4 address")
+	}
+	if local == remote {
+		return errors.New("local and remote public IP addresses must differ")
+	}
+	for _, s := range []string{cfg.LocalSubnet, cfg.RemoteSubnet} {
+		p, err := netip.ParsePrefix(s)
+		if err != nil || !p.Addr().Is4() || p.Masked() != p {
+			return fmt.Errorf("subnet must be a canonical IPv4 CIDR: %q", s)
+		}
+	}
+	if !namePattern.MatchString(cfg.ConnectionName) || cfg.ConnectionName == "." || cfg.ConnectionName == ".." {
+		return errors.New("connection-name must contain 1-64 letters, digits, dots, underscores or hyphens, starting with a letter or digit")
+	}
+	if err := checkProposal(cfg.IKE); err != nil {
+		return fmt.Errorf("IKE: %w", err)
+	}
+	if err := checkProposal(cfg.ESP); err != nil {
+		return fmt.Errorf("ESP: %w", err)
+	}
+	switch cfg.Auto {
+	case "add", "start", "route", "ignore":
+	default:
+		return errors.New("auto must be add, start, route or ignore")
+	}
+	if cfg.MinPSKLength < 16 {
+		return errors.New("min-psk-length must be at least 16")
+	}
+	if cfg.OutputDir == "" {
+		return errors.New("output-dir cannot be empty")
+	}
+	return nil
+}
+
+func readPSK(path string, fromStdin bool, minLength int) (string, error) {
+	if path != "" && fromStdin {
+		return "", errors.New("choose either --psk-file or --psk-stdin")
+	}
+	if path == "" && !fromStdin {
+		return "", errors.New("provide --psk-file or --psk-stdin")
+	}
+	var data []byte
+	var err error
+	if fromStdin {
+		data, err = io.ReadAll(io.LimitReader(os.Stdin, 8193))
+	} else {
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return "", statErr
+		}
+		if !info.Mode().IsRegular() {
+			return "", errors.New("PSK file must be a regular file, not a symlink")
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			return "", errors.New("PSK file must not be readable by group or others; use chmod 600")
+		}
+		if info.Size() > 8192 {
+			return "", errors.New("PSK file is too large")
+		}
+		data, err = os.ReadFile(path)
+	}
 	if err != nil {
-		return fmt.Errorf("invalid IPv4 CIDR: %s", cidr)
-	}
-	if parsed.To4() == nil {
-		return fmt.Errorf("CIDR must be IPv4: %s", cidr)
-	}
-	return nil
-}
-
-func validatePSK(psk string, minLength int) error {
-	if minLength < 8 {
-		return errors.New("minimum PSK length cannot be less than 8")
-	}
-	if len(strings.TrimSpace(psk)) < minLength {
-		return fmt.Errorf("PSK must be at least %d characters", minLength)
-	}
-	return nil
-}
-
-func validateName(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return errors.New("connection name cannot be empty")
-	}
-	for _, r := range name {
-		if !(r == '-' || r == '_' || r == '.' ||
-			(r >= 'a' && r <= 'z') ||
-			(r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9')) {
-			return fmt.Errorf("invalid character in connection name: %q", r)
-		}
-	}
-	return nil
-}
-
-func validateChoice(name string, value string, allowed map[string]struct{}) error {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return fmt.Errorf("%s cannot be empty", name)
-	}
-	if _, ok := allowed[value]; !ok {
-		return fmt.Errorf("invalid %s: %s", name, value)
-	}
-	return nil
-}
-
-func validateConfig(cfg Config) error {
-	if err := validateIPv4(cfg.LocalPublicIP); err != nil {
-		return err
-	}
-	if err := validateIPv4(cfg.RemotePublicIP); err != nil {
-		return err
-	}
-	if err := validateIPv4CIDR(cfg.LocalSubnet); err != nil {
-		return err
-	}
-	if err := validateIPv4CIDR(cfg.RemoteSubnet); err != nil {
-		return err
-	}
-	if err := validatePSK(cfg.PSK, cfg.MinPSKLength); err != nil {
-		return err
-	}
-	if err := validateName(cfg.ConnectionName); err != nil {
-		return err
-	}
-	if strings.TrimSpace(cfg.IKE) == "" {
-		return errors.New("IKE setting cannot be empty")
-	}
-	if strings.TrimSpace(cfg.ESP) == "" {
-		return errors.New("ESP setting cannot be empty")
-	}
-	if err := validateChoice("key exchange", cfg.KeyExchange, map[string]struct{}{
-		"ikev1": {},
-		"ikev2": {},
-	}); err != nil {
-		return err
-	}
-	if err := validateChoice("auto", cfg.Auto, map[string]struct{}{
-		"add":    {},
-		"route":  {},
-		"start":  {},
-		"ignore": {},
-	}); err != nil {
-		return err
-	}
-	if strings.TrimSpace(cfg.OutputDir) == "" {
-		return errors.New("output directory cannot be empty")
-	}
-	return nil
-}
-
-func normalizeConfig(cfg Config) Config {
-	cfg.LocalPublicIP = strings.TrimSpace(cfg.LocalPublicIP)
-	cfg.RemotePublicIP = strings.TrimSpace(cfg.RemotePublicIP)
-	cfg.LocalSubnet = strings.TrimSpace(cfg.LocalSubnet)
-	cfg.RemoteSubnet = strings.TrimSpace(cfg.RemoteSubnet)
-	cfg.PSK = strings.TrimSpace(cfg.PSK)
-	cfg.ConnectionName = strings.TrimSpace(cfg.ConnectionName)
-	cfg.IKE = strings.TrimSpace(cfg.IKE)
-	cfg.ESP = strings.TrimSpace(cfg.ESP)
-	cfg.KeyExchange = strings.TrimSpace(cfg.KeyExchange)
-	cfg.Auto = strings.TrimSpace(cfg.Auto)
-	cfg.OutputDir = filepath.Clean(strings.TrimSpace(cfg.OutputDir))
-	return cfg
-}
-
-func buildIPSecConf(cfg Config) string {
-	var b strings.Builder
-	b.WriteString("config setup\n")
-	b.WriteString("    protostack=netkey\n\n")
-	b.WriteString("conn ")
-	b.WriteString(cfg.ConnectionName)
-	b.WriteString("\n")
-	b.WriteString("    auto=")
-	b.WriteString(cfg.Auto)
-	b.WriteString("\n")
-	b.WriteString("    left=")
-	b.WriteString(cfg.LocalPublicIP)
-	b.WriteString("\n")
-	b.WriteString("    leftsubnet=")
-	b.WriteString(cfg.LocalSubnet)
-	b.WriteString("\n")
-	b.WriteString("    right=")
-	b.WriteString(cfg.RemotePublicIP)
-	b.WriteString("\n")
-	b.WriteString("    rightsubnet=")
-	b.WriteString(cfg.RemoteSubnet)
-	b.WriteString("\n")
-	b.WriteString("    authby=secret\n")
-	b.WriteString("    ike=")
-	b.WriteString(cfg.IKE)
-	b.WriteString("\n")
-	b.WriteString("    esp=")
-	b.WriteString(cfg.ESP)
-	b.WriteString("\n")
-	b.WriteString("    keyexchange=")
-	b.WriteString(cfg.KeyExchange)
-	b.WriteString("\n")
-	return b.String()
-}
-
-func buildIPSecSecrets(cfg Config) string {
-	return fmt.Sprintf("%s %s : PSK %q\n", cfg.LocalPublicIP, cfg.RemotePublicIP, cfg.PSK)
-}
-
-func ensureDir(path string) error {
-	info, err := os.Stat(path)
-	if err == nil {
-		if !info.IsDir() {
-			return fmt.Errorf("path exists but is not a directory: %s", path)
-		}
-		return nil
-	}
-	if !os.IsNotExist(err) {
-		return err
-	}
-	return os.MkdirAll(path, 0755)
-}
-
-func testWritePermission(dir string) error {
-	file, err := os.CreateTemp(dir, ".write-test-*")
-	if err != nil {
-		return fmt.Errorf("no write permission for directory %s: %v", dir, err)
-	}
-	name := file.Name()
-	if closeErr := file.Close(); closeErr != nil {
-		_ = os.Remove(name)
-		return closeErr
-	}
-	return os.Remove(name)
-}
-
-func backupFile(path string) (string, error) {
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
 		return "", err
 	}
-
-	backupPath := fmt.Sprintf("%s.backup.%s", path, time.Now().Format("20060102-150405"))
-	if err := os.Rename(path, backupPath); err != nil {
-		return "", err
+	if len(data) > 8192 {
+		return "", errors.New("PSK input is too large")
 	}
-	return backupPath, nil
+	value := strings.TrimSuffix(string(data), "\n")
+	value = strings.TrimSuffix(value, "\r")
+	if len(value) < minLength {
+		return "", fmt.Errorf("PSK must contain at least %d bytes", minLength)
+	}
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return "", errors.New("PSK cannot contain line breaks or NUL bytes")
+	}
+	return value, nil
 }
 
-func writeFileAtomic(path string, data string, mode os.FileMode) error {
+func quoteSecret(s string) string {
+	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
+
+func render(cfg Config, psk string) (string, string) {
+	conf := fmt.Sprintf("config setup\n    protostack=netkey\n\nconn %s\n    type=tunnel\n    authby=secret\n    keyexchange=ikev2\n    ike=%s\n    esp=%s\n    left=%s\n    leftsubnet=%s\n    right=%s\n    rightsubnet=%s\n    auto=%s\n", cfg.ConnectionName, cfg.IKE, cfg.ESP, cfg.LocalPublicIP, cfg.LocalSubnet, cfg.RemotePublicIP, cfg.RemoteSubnet, cfg.Auto)
+	secrets := fmt.Sprintf("%s %s : PSK %s\n", cfg.LocalPublicIP, cfg.RemotePublicIP, quoteSecret(psk))
+	return conf, secrets
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-
-	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	tmp, err := os.CreateTemp(dir, ".ipsecgen-*")
 	if err != nil {
 		return err
 	}
-
-	tmpName := tmp.Name()
-	removeTmp := true
-
-	defer func() {
-		if removeTmp {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.WriteString(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-
+	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
+		tmp.Close()
 		return err
 	}
-
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+		tmp.Close()
 		return err
 	}
-
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
+	return syncDir(dir)
+}
 
-	removeTmp = false
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func inspectTarget(t *target) error {
+	info, err := os.Lstat(t.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular target: %s", t.path)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink: %s", t.path)
+	}
+	t.previousMode = info.Mode().Perm()
+	t.previous, err = os.ReadFile(t.path)
+	if err != nil {
+		return err
+	}
+	t.existed = true
 	return nil
 }
 
-func restartIPsec() error {
-	cmd := exec.Command("systemctl", "restart", "ipsec")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+func uniqueBackupPath(path string) (string, error) {
+	for i := 0; i < 8; i++ {
+		random := make([]byte, 6)
+		if _, err := rand.Read(random); err != nil {
+			return "", err
+		}
+		candidate := fmt.Sprintf("%s.backup.%s.%x", path, time.Now().UTC().Format("20060102T150405"), random)
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("could not allocate unique backup path")
 }
 
-func printUsage() {
-	fmt.Println("Usage:")
-	fmt.Println("  ipsecgen --local-public-ip 10.0.0.1 --remote-public-ip 10.0.0.2 --local-subnet 192.168.10.0/24 --remote-subnet 192.168.20.0/24 --psk supersecretkey")
-	fmt.Println()
-	fmt.Println("Optional:")
-	fmt.Println("  --connection-name tunnel")
-	fmt.Println("  --ike aes256-sha2")
-	fmt.Println("  --esp aes256-sha2")
-	fmt.Println("  --key-exchange ikev2")
-	fmt.Println("  --auto start")
-	fmt.Println("  --output-dir /etc")
-	fmt.Println("  --restart-ipsec")
-	fmt.Println("  --dry-run")
-	fmt.Println("  --skip-backup")
-	fmt.Println("  --min-psk-length 16")
-	fmt.Println("  --print-json")
-	fmt.Println("  --version")
+func makeBackup(t *target) error {
+	if !t.existed {
+		return nil
+	}
+	path, err := uniqueBackupPath(t.path)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(t.previous); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	t.backup = path
+	return syncDir(filepath.Dir(path))
+}
+
+func rollback(targets []target, written int) error {
+	var failures []string
+	for i := written - 1; i >= 0; i-- {
+		t := targets[i]
+		var err error
+		if t.existed {
+			err = writeAtomic(t.path, t.previous, t.previousMode)
+		} else {
+			err = os.Remove(t.path)
+			if errors.Is(err, os.ErrNotExist) {
+				err = nil
+			}
+		}
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", t.path, err))
+		}
+	}
+	if len(failures) > 0 {
+		return errors.New(strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+func install(targets []target, backups bool) (map[string]string, error) {
+	result := map[string]string{}
+	for i := range targets {
+		if err := inspectTarget(&targets[i]); err != nil {
+			return nil, err
+		}
+	}
+	if backups {
+		for i := range targets {
+			if err := makeBackup(&targets[i]); err != nil {
+				return nil, err
+			}
+			if targets[i].backup != "" {
+				result[targets[i].path] = targets[i].backup
+			}
+		}
+	}
+	for i := range targets {
+		if err := writeAtomic(targets[i].path, targets[i].data, targets[i].mode); err != nil {
+			rollbackErr := rollback(targets, i+1)
+			if rollbackErr != nil {
+				return result, fmt.Errorf("write failed: %w; rollback failed: %v", err, rollbackErr)
+			}
+			return result, fmt.Errorf("write failed and previous state restored: %w", err)
+		}
+	}
+	return result, nil
+}
+
+func restartIPsec() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "restart", "ipsec")
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("ipsec restart timed out: %w", ctx.Err())
+	}
+	if err != nil {
+		return fmt.Errorf("ipsec restart failed: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func main() {
-	cfg := defaultConfig()
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
 
-	localPublicIP := flag.String("local-public-ip", "", "Local public IPv4 address required")
-	remotePublicIP := flag.String("remote-public-ip", "", "Remote public IPv4 address required")
-	localSubnet := flag.String("local-subnet", "", "Local IPv4 subnet in CIDR format required")
-	remoteSubnet := flag.String("remote-subnet", "", "Remote IPv4 subnet in CIDR format required")
-	psk := flag.String("psk", "", "Pre-shared key required")
-	connectionName := flag.String("connection-name", cfg.ConnectionName, "Connection name")
-	ike := flag.String("ike", cfg.IKE, "IKE encryption algorithm")
-	esp := flag.String("esp", cfg.ESP, "ESP encryption algorithm")
-	keyExchange := flag.String("key-exchange", cfg.KeyExchange, "Key exchange protocol")
-	auto := flag.String("auto", cfg.Auto, "Auto-start option")
-	outputDir := flag.String("output-dir", cfg.OutputDir, "Output directory for config files")
-	restart := flag.Bool("restart-ipsec", false, "Restart ipsec service after generation")
-	dryRun := flag.Bool("dry-run", false, "Print generated files without writing")
-	skipBackup := flag.Bool("skip-backup", false, "Do not backup existing files")
-	minPSKLength := flag.Int("min-psk-length", cfg.MinPSKLength, "Minimum PSK length")
-	printJSON := flag.Bool("print-json", false, "Output results in JSON format")
-	version := flag.Bool("version", false, "Show version")
-
+func run() error {
+	local := flag.String("local-public-ip", "", "Local IPv4 endpoint")
+	remote := flag.String("remote-public-ip", "", "Remote IPv4 endpoint")
+	localSubnet := flag.String("local-subnet", "", "Local IPv4 CIDR")
+	remoteSubnet := flag.String("remote-subnet", "", "Remote IPv4 CIDR")
+	name := flag.String("connection-name", "tunnel", "Connection name")
+	ike := flag.String("ike", "aes256-sha2_256", "Libreswan IKE proposal")
+	esp := flag.String("esp", "aes256-sha2_256", "Libreswan ESP proposal")
+	auto := flag.String("auto", "add", "Connection startup behavior")
+	outputDir := flag.String("output-dir", ".", "Destination directory")
+	pskFile := flag.String("psk-file", "", "Read PSK from protected file")
+	pskStdin := flag.Bool("psk-stdin", false, "Read PSK from standard input")
+	minPSK := flag.Int("min-psk-length", 32, "Minimum PSK length in bytes")
+	dryRun := flag.Bool("dry-run", false, "Validate and show paths without writing")
+	skipBackup := flag.Bool("skip-backup", false, "Do not create backups")
+	restart := flag.Bool("restart-ipsec", false, "Restart the ipsec service")
+	printJSON := flag.Bool("print-json", false, "Print JSON summary")
+	showVersion := flag.Bool("version", false, "Print version")
 	flag.Parse()
-
-	if *version {
-		fmt.Println("ipsecgen version 1.1.0")
-		os.Exit(0)
+	if *showVersion {
+		fmt.Println("ipsecgen", version)
+		return nil
 	}
-
-	if *localPublicIP == "" || *remotePublicIP == "" || *localSubnet == "" || *remoteSubnet == "" || *psk == "" {
-		printUsage()
-		os.Exit(2)
+	cfg := Config{
+		LocalPublicIP: strings.TrimSpace(*local), RemotePublicIP: strings.TrimSpace(*remote),
+		LocalSubnet: strings.TrimSpace(*localSubnet), RemoteSubnet: strings.TrimSpace(*remoteSubnet),
+		ConnectionName: strings.TrimSpace(*name), IKE: strings.TrimSpace(*ike), ESP: strings.TrimSpace(*esp),
+		Auto: strings.TrimSpace(*auto), OutputDir: *outputDir, RestartIPsec: *restart,
+		DryRun: *dryRun, SkipBackup: *skipBackup, MinPSKLength: *minPSK,
 	}
-
-	cfg.LocalPublicIP = *localPublicIP
-	cfg.RemotePublicIP = *remotePublicIP
-	cfg.LocalSubnet = *localSubnet
-	cfg.RemoteSubnet = *remoteSubnet
-	cfg.PSK = *psk
-	cfg.ConnectionName = *connectionName
-	cfg.IKE = *ike
-	cfg.ESP = *esp
-	cfg.KeyExchange = *keyExchange
-	cfg.Auto = *auto
-	cfg.OutputDir = *outputDir
-	cfg.RestartIPsec = *restart
-	cfg.DryRun = *dryRun
-	cfg.SkipBackup = *skipBackup
-	cfg.MinPSKLength = *minPSKLength
-
-	cfg = normalizeConfig(cfg)
-
-	if err := validateConfig(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "validation error: %v\n", err)
-		os.Exit(1)
+	if err := validate(cfg); err != nil {
+		return err
 	}
-
-	confPath := filepath.Join(cfg.OutputDir, "ipsec.conf")
-	secretsPath := filepath.Join(cfg.OutputDir, "ipsec.secrets")
-
-	confContent := buildIPSecConf(cfg)
-	secretsContent := buildIPSecSecrets(cfg)
-
-	if cfg.DryRun {
-		if *printJSON {
-			safeCfg := cfg
-			safeCfg.PSK = "***REDACTED***"
-			out := map[string]any{
-				"ok":            true,
-				"dry_run":       true,
-				"ipsec_conf":    confPath,
-				"ipsec_secrets": secretsPath,
-				"config":        safeCfg,
-				"conf_content":  confContent,
+	if cfg.DryRun && cfg.RestartIPsec {
+		return errors.New("--dry-run cannot be combined with --restart-ipsec")
+	}
+	psk, err := readPSK(*pskFile, *pskStdin, cfg.MinPSKLength)
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.Abs(cfg.OutputDir)
+	if err != nil {
+		return err
+	}
+	cfg.OutputDir = dir
+	confPath := filepath.Join(dir, "ipsec.conf")
+	secretsPath := filepath.Join(dir, "ipsec.secrets")
+	result := Result{OK: true, Version: version, DryRun: cfg.DryRun, Config: cfg, Files: []string{confPath, secretsPath}}
+	if !cfg.DryRun {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("output directory must already exist: %w", err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("output directory must be a real directory")
+		}
+		conf, secrets := render(cfg, psk)
+		targets := []target{{path: confPath, data: []byte(conf), mode: 0644}, {path: secretsPath, data: []byte(secrets), mode: 0600}}
+		backups, err := install(targets, !cfg.SkipBackup)
+		if err != nil {
+			return err
+		}
+		result.Backups = backups
+		if cfg.RestartIPsec {
+			if err := restartIPsec(); err != nil {
+				return err
 			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			if err := enc.Encode(out); err != nil {
-				fmt.Fprintf(os.Stderr, "failed to encode JSON: %v\n", err)
-				os.Exit(1)
-			}
-		} else {
-			fmt.Printf("Would write %s:\n\n%s\n", confPath, confContent)
-			fmt.Printf("Would write %s:\n\n%s", secretsPath, "***REDACTED***\n")
-		}
-		os.Exit(0)
-	}
-
-	if err := ensureDir(cfg.OutputDir); err != nil {
-		fmt.Fprintf(os.Stderr, "directory error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := testWritePermission(cfg.OutputDir); err != nil {
-		fmt.Fprintf(os.Stderr, "permission error: %v\n", err)
-		os.Exit(1)
-	}
-
-	backups := make(map[string]string)
-
-	if !cfg.SkipBackup {
-		if backupPath, err := backupFile(confPath); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to backup %s: %v\n", confPath, err)
-			os.Exit(1)
-		} else if backupPath != "" {
-			backups[confPath] = backupPath
-		}
-
-		if backupPath, err := backupFile(secretsPath); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to backup %s: %v\n", secretsPath, err)
-			os.Exit(1)
-		} else if backupPath != "" {
-			backups[secretsPath] = backupPath
+			result.Restarted = true
 		}
 	}
-
-	if err := writeFileAtomic(confPath, confContent, 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", confPath, err)
-		os.Exit(1)
-	}
-
-	if err := writeFileAtomic(secretsPath, secretsContent, 0600); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", secretsPath, err)
-		os.Exit(1)
-	}
-
 	if *printJSON {
-		safeCfg := cfg
-		safeCfg.PSK = "***REDACTED***"
-		out := map[string]any{
-			"ok":            true,
-			"ipsec_conf":    confPath,
-			"ipsec_secrets": secretsPath,
-			"backups":       backups,
-			"config":        safeCfg,
-		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(out); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to encode JSON: %v\n", err)
-			os.Exit(1)
-		}
+		return enc.Encode(result)
+	}
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	if cfg.DryRun {
+		fmt.Fprintln(out, "Dry run: configuration validated; no files written")
 	} else {
-		fmt.Printf("Generated %s\n", confPath)
-		fmt.Printf("Generated %s\n", secretsPath)
-
-		for original, backup := range backups {
-			fmt.Printf("Backed up %s to %s\n", original, backup)
-		}
+		fmt.Fprintln(out, "Generated Libreswan configuration")
 	}
-
-	if cfg.RestartIPsec {
-		if err := restartIPsec(); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to restart ipsec: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("Restarted ipsec service")
+	for _, path := range result.Files {
+		fmt.Fprintln(out, path)
 	}
+	for path, backup := range result.Backups {
+		fmt.Fprintf(out, "Backup: %s -> %s\n", path, backup)
+	}
+	if result.Restarted {
+		fmt.Fprintln(out, "IPsec service restarted")
+	}
+	return nil
 }
